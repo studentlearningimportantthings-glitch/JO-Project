@@ -1,4 +1,7 @@
-//new recevier code - cuurently working with
+// Receiver: on each button press runs ONE sequence, then waits for the next press
+//   1. Motor clockwise, 4 s, max speed
+//   2. Motor counterclockwise, 3 s, half speed
+//   3. Servo to 0 degrees, then to 40 degrees
 
 #include <WiFi.h>
 #include <esp_now.h>
@@ -9,13 +12,24 @@
 #define PAUSE_LED_PIN 15   // lights while the sender is paused
 
 // ---- Motor driver pins (BTS7960) ----
-const int RPWM = 32;       // forward PWM                        Real pin
-const int LPWM = 33;       // reverse PWM                       Real pin 
+const int RPWM = 32;       // forward PWM (clockwise)
+const int LPWM = 33;       // reverse PWM (counterclockwise)
 const int R_EN = 25;       // enable forward half-bridge        Not hooked too
 const int L_EN = 26;       // enable reverse half-bridge        Not hooked too
-const int SERVO_PIN = 18;  // servo signal                      Real Pin
+const int SERVO_PIN = 18;  // servo signal (CHANGED from 18: set to the pin the wire is really on)
 
 Servo myServo;
+
+// ---- Sequence settings (edit these to tune the sequence) ----
+const int FORWARD_SPEED = 255;                // max speed
+const int REVERSE_SPEED = 127;                // half speed
+const unsigned long FORWARD_MS = 4000;        // clockwise time
+const unsigned long REVERSE_MS = 3000;        // counterclockwise time
+const unsigned long STOP_PAUSE_MS = 300;      // brief stop between directions (protects the driver)
+const unsigned long SERVO_HOLD_MS = 500;      // time at 0 degrees before moving to 40
+const int SERVO_START_ANGLE = 0;
+const int SERVO_END_ANGLE = 40;
+const unsigned long LOCKOUT_MS = 1000;        // ignore button presses this long after a sequence ends
 
 // Must match the sender exactly
 typedef struct {
@@ -27,9 +41,10 @@ typedef struct {
 Message msg;
 
 // ---- Sequence state ----
-// 0 = idle, 1 = forward, 2 = short stop, 3 = reverse
+// 0 = idle, 1 = forward, 2 = short stop, 3 = reverse, 4 = servo at 0 degrees
 int seqStep = 0;
 unsigned long stepStart = 0;
+unsigned long seqEndTime = 0;           // when the last sequence finished (0 = none yet)
 bool lastPaused = false;
 bool firstMessage = true;               // first message only syncs state
 volatile bool startRequested = false;   // set by the radio callback, read in loop()
@@ -50,31 +65,10 @@ void stopMotor() {
   analogWrite(LPWM, 0);
 }
 
-// ---- NEW: Servo move, 0 degrees then 15 degrees (non-blocking) ----
-const unsigned long SERVO_HOLD_MS = 500;   // time spent at 0 before going to 15
-int servoMoveStep = 0;                     // 0 = idle, 1 = waiting at 0 degrees
-unsigned long servoMoveStart = 0;
-
-// Call this to start the move: servo goes to 0, then 15 after SERVO_HOLD_MS
-void servoZeroThen15() {
-  if (servoMoveStep != 0) return;          // already running, ignore
-  myServo.write(0);
-  servoMoveStart = millis();
-  servoMoveStep = 1;
-}
-
-// Called from loop(): finishes the move once the hold time is up
-void updateServoMove() {
-  if (servoMoveStep == 1 && millis() - servoMoveStart >= SERVO_HOLD_MS) {
-    myServo.write(15);
-    servoMoveStep = 0;
-  }
-}
-
 // Runs automatically whenever a message arrives
 // (on older ESP32 core 2.x, change the first parameter to: const uint8_t *mac)
 void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len != sizeof(msg)) return;   // NEW: ignore messages with the wrong size
+  if (len != sizeof(msg)) return;   // ignore messages with the wrong size
 
   memcpy(&msg, data, sizeof(msg));
   digitalWrite(LED_PIN, msg.ledState);
@@ -85,8 +79,8 @@ void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     lastPaused = msg.paused;
     firstMessage = false;
   } else {
-    // Start the motor sequence only at the moment the button is pressed
-    if (msg.paused && !lastPaused) {
+    // CHANGED: every button press (any change of "paused") asks for one sequence
+    if (msg.paused != lastPaused) {
       startRequested = true;
     }
     lastPaused = msg.paused;
@@ -115,7 +109,6 @@ void setup() {
   myServo.setPeriodHertz(50);
   myServo.attach(SERVO_PIN, 500, 2400);
   myServo.write(90);
-  // NEW: shows in the Serial Monitor whether the servo attached correctly
   Serial.println(myServo.attached() ? "Servo attached: YES" : "Servo attached: NO");
 
   WiFi.mode(WIFI_STA);
@@ -127,41 +120,44 @@ void setup() {
 }
 
 void loop() {
-  updateServoMove();   // NEW: keeps the 0-then-15 servo move running
-
-  // Button press arrived: begin the sequence (unless one is already running)
+  // Button press arrived: start ONE sequence (ignored while running or just after one ends)
   if (startRequested) {
     startRequested = false;
-    if (seqStep == 0) {
+    if (seqStep == 0 && (seqEndTime == 0 || millis() - seqEndTime >= LOCKOUT_MS)) {
       seqStep = 1;
       stepStart = millis();
       digitalWrite(R_EN, HIGH);   // enable the driver only while the sequence runs
       digitalWrite(L_EN, HIGH);
-      forward(40);
-      myServo.write(0);
-      Serial.println("Motor sequence started");
+      forward(FORWARD_SPEED);     // clockwise, max speed
+      Serial.println("Sequence started: clockwise");
     }
   }
 
+  if (seqStep == 0) return;       // idle: nothing to do
+
   unsigned long elapsed = millis() - stepStart;
 
-  if (seqStep == 1 && elapsed >= 2000) {          // forward done
+  if (seqStep == 1 && elapsed >= FORWARD_MS) {            // clockwise done
     stopMotor();
-    myServo.write(90);
     seqStep = 2;
     stepStart = millis();
-  } else if (seqStep == 2 && elapsed >= 500) {    // short stop done
-    reverse(200);
-    myServo.write(100);
+  } else if (seqStep == 2 && elapsed >= STOP_PAUSE_MS) {  // brief stop done
+    reverse(REVERSE_SPEED);                               // counterclockwise, half speed
+    Serial.println("Counterclockwise");
     seqStep = 3;
     stepStart = millis();
-    print("arm down")
-  } else if (seqStep == 3 && elapsed >= 2000) {   // reverse done
+  } else if (seqStep == 3 && elapsed >= REVERSE_MS) {     // counterclockwise done
     stopMotor();
-    digitalWrite(R_EN, LOW);                      // disable the driver again
+    digitalWrite(R_EN, LOW);                              // disable the driver again
     digitalWrite(L_EN, LOW);
-    myServo.write(0);
+    myServo.write(SERVO_START_ANGLE);                    // servo to 0 degrees
+    Serial.println("Servo to 0");
+    seqStep = 4;
+    stepStart = millis();
+  } else if (seqStep == 4 && elapsed >= SERVO_HOLD_MS) {  // servo hold done
+    myServo.write(SERVO_END_ANGLE);                       // servo to 40 degrees
+    Serial.println("Servo to 40, sequence finished");
     seqStep = 0;
-    Serial.println("Motor sequence finished");
+    seqEndTime = millis();
   }
 }
