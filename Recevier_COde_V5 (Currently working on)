@@ -1,0 +1,224 @@
+// Receiver: two-press system. Each button press runs ONE action, then waits for the next press.
+//   Press 1 = BOTTLE RELOAD : motor forward 2 s, then straight into reverse 2 s (no pause)
+//   Press 2 = BOTTLE LAUNCH : servo 180 -> 150 degrees, then straight back to 180, then servo off
+//   Press 3 = BOTTLE RELOAD again, and so on.
+
+#include <WiFi.h>
+#include <esp_now.h>
+#include <ESP32Servo.h>
+
+// ---- LEDs ----
+#define LED_PIN 2          // blink LED
+#define PAUSE_LED_PIN 15   // lights while the sender is paused
+
+// ---- Motor driver pins (BTS7960) ----
+const int RPWM = 32;       // forward PWM
+const int LPWM = 33;       // reverse PWM
+const int R_EN = 25;       // enable forward half-bridge        Not hooked too
+const int L_EN = 26;       // enable reverse half-bridge        Not hooked too
+const int SERVO_PIN = 18;  // servo signal (set to the pin the wire is really on)
+
+Servo myServo;
+
+// ---- BOTTLE RELOAD settings ----
+const int RELOAD_FORWARD_SPEED = 70;               // 0 to 255
+const int RELOAD_REVERSE_SPEED = 70;               // 0 to 255
+const unsigned long RELOAD_FORWARD_MS = 2000;       // motor forward time
+const unsigned long RELOAD_REVERSE_MS = 2000;       // motor reverse time
+
+// ---- BOTTLE LAUNCH settings ----
+const int LAUNCH_REST_ANGLE = 180;                  // servo start and end position
+const int LAUNCH_ANGLE = 150;                       // servo launch position
+const unsigned long LAUNCH_TRAVEL_MS = 200;         // time for the servo to physically reach 150 before it returns
+const unsigned long LAUNCH_RETURN_MS = 500;         // time to get back to 180 before the servo turns off
+
+// ---- General ----
+const unsigned long LOCKOUT_MS = 1000;              // ignore button presses this long after an action ends
+
+// Must match the sender exactly
+typedef struct {
+  int count;
+  bool ledState;
+  bool paused;
+} Message;
+
+Message msg;
+
+// ---- Action state ----
+// action: 0 = idle, 1 = bottle reload, 2 = bottle launch
+// step:   progress inside the current action
+int action = 0;
+int step = 0;
+unsigned long stepStart = 0;
+unsigned long actionEndTime = 0;        // when the last action finished (0 = none yet)
+bool nextIsLaunch = false;              // false = next press reloads, true = next press launches
+bool lastPaused = false;
+bool firstMessage = true;               // first message only syncs state
+volatile bool startRequested = false;   // set by the radio callback, read in loop()
+
+// ---- Motor functions (speed: 0 to 255) ----
+void forward(int speed) {
+  analogWrite(LPWM, 0);       // keep the opposite side off
+  analogWrite(RPWM, speed);
+}
+
+void reverse(int speed) {
+  analogWrite(RPWM, 0);
+  analogWrite(LPWM, speed);
+}
+
+void stopMotor() {
+  analogWrite(RPWM, 0);
+  analogWrite(LPWM, 0);
+}
+
+// =====================================================
+//  BOTTLE RELOAD: motor forward, then straight into reverse
+//  steps: 1 = forward, 2 = reverse
+// =====================================================
+void startBottleReload() {
+  action = 1;
+  step = 1;
+  stepStart = millis();
+  digitalWrite(R_EN, HIGH);          // enable the driver only while reloading
+  digitalWrite(L_EN, HIGH);
+  forward(RELOAD_FORWARD_SPEED);
+  Serial.println("Bottle reload: forward");
+}
+
+void updateBottleReload() {
+  unsigned long elapsed = millis() - stepStart;
+
+  if (step == 1 && elapsed >= RELOAD_FORWARD_MS) {          // forward done, go straight to reverse
+    reverse(RELOAD_REVERSE_SPEED);
+    Serial.println("Bottle reload: reverse");
+    step = 2;
+    stepStart = millis();
+  } else if (step == 2 && elapsed >= RELOAD_REVERSE_MS) {   // reverse done
+    stopMotor();
+    digitalWrite(R_EN, LOW);                                // disable the driver again
+    digitalWrite(L_EN, LOW);
+    Serial.println("Bottle reload: done");
+    action = 0;
+    step = 0;
+    actionEndTime = millis();
+  }
+}
+
+// ---- Servo power helpers ----
+// servoOn: starts the servo signal (the servo holds its position)
+void servoOn() {
+  myServo.setPeriodHertz(50);
+  myServo.attach(SERVO_PIN, 500, 2400);
+}
+
+// servoOff: stops the signal, so the servo horn is loose (no stiffness)
+void servoOff() {
+  if (myServo.attached()) {
+    myServo.detach();
+  }
+  pinMode(SERVO_PIN, OUTPUT);
+  digitalWrite(SERVO_PIN, LOW);      // keep the pin quiet so the servo stays relaxed
+}
+
+// =====================================================
+//  BOTTLE LAUNCH: servo 180 -> 150, straight back to 180, servo off
+//  steps: 1 = moving to 150, 2 = returning to 180
+// =====================================================
+void startBottleLaunch() {
+  action = 2;
+  step = 1;
+  stepStart = millis();
+  servoOn();
+  myServo.write(LAUNCH_ANGLE);       // straight to 150 degrees
+  Serial.println(myServo.attached() ? "Bottle launch: servo to 150" : "Bottle launch: servo attach FAILED");
+}
+
+void updateBottleLaunch() {
+  unsigned long elapsed = millis() - stepStart;
+
+  if (step == 1 && elapsed >= LAUNCH_TRAVEL_MS) {           // reached 150, go straight back
+    myServo.write(LAUNCH_REST_ANGLE);                       // back to 180 degrees
+    Serial.println("Bottle launch: servo back to 180");
+    step = 2;
+    stepStart = millis();
+  } else if (step == 2 && elapsed >= LAUNCH_RETURN_MS) {    // back at 180
+    servoOff();                                             // servo off, horn is loose
+    Serial.println("Bottle launch: servo off, done");
+    action = 0;
+    step = 0;
+    actionEndTime = millis();
+  }
+}
+
+// Runs automatically whenever a message arrives
+// (on older ESP32 core 2.x, change the first parameter to: const uint8_t *mac)
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  if (len != sizeof(msg)) return;   // ignore messages with the wrong size
+
+  memcpy(&msg, data, sizeof(msg));
+  digitalWrite(LED_PIN, msg.ledState);
+  digitalWrite(PAUSE_LED_PIN, msg.paused);
+
+  // The first message only syncs the state, it never starts anything
+  if (firstMessage) {
+    lastPaused = msg.paused;
+    firstMessage = false;
+  } else {
+    // Every button press (any change of "paused") asks for one action
+    if (msg.paused != lastPaused) {
+      startRequested = true;
+    }
+    lastPaused = msg.paused;
+  }
+
+  Serial.printf("Received #%d, LED=%d, paused=%d\n", msg.count, msg.ledState, msg.paused);
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(LED_PIN, OUTPUT);
+  pinMode(PAUSE_LED_PIN, OUTPUT);
+  digitalWrite(PAUSE_LED_PIN, LOW);
+
+  pinMode(RPWM, OUTPUT);
+  pinMode(LPWM, OUTPUT);
+  pinMode(R_EN, OUTPUT);
+  pinMode(L_EN, OUTPUT);
+  digitalWrite(R_EN, LOW);    // driver stays disabled until a reload
+  digitalWrite(L_EN, LOW);    // (only has an effect if R_EN / L_EN are wired)
+  stopMotor();
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+
+  servoOff();                         // servo stays relaxed until a launch starts
+
+  WiFi.mode(WIFI_STA);
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    return;
+  }
+  esp_now_register_recv_cb(onReceive);
+}
+
+void loop() {
+  // Button press arrived: start ONE action (ignored while busy or just after one ends)
+  if (startRequested) {
+    startRequested = false;
+    if (action == 0 && (actionEndTime == 0 || millis() - actionEndTime >= LOCKOUT_MS)) {
+      if (!nextIsLaunch) {
+        startBottleReload();      // press 1, 3, 5 ...
+      } else {
+        startBottleLaunch();      // press 2, 4, 6 ...
+      }
+      nextIsLaunch = !nextIsLaunch;
+    }
+  }
+
+  if (action == 1) {
+    updateBottleReload();
+  } else if (action == 2) {
+    updateBottleLaunch();
+  }
+}
