@@ -152,14 +152,15 @@ void loop() {
     stepStart = millis();
   } else if (seqStep == 2 && elapsed >= 500) {    // short stop done
     reverse(200);
-    myServo.write(180);
+    myServo.write(100);
     seqStep = 3;
     stepStart = millis();
+    print("arm down")
   } else if (seqStep == 3 && elapsed >= 2000) {   // reverse done
     stopMotor();
     digitalWrite(R_EN, LOW);                      // disable the driver again
     digitalWrite(L_EN, LOW);
-    myServo.write(90);
+    myServo.write(0);
     seqStep = 0;
     Serial.println("Motor sequence finished");
   }
