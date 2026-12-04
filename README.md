@@ -10,7 +10,7 @@ we established that we need to build 3 parts
 - The Auto Loader
 - The button
 
-#
+
 
 #Building
 the building processes started with the the catapult
@@ -22,9 +22,23 @@ Wood
 Motor
 34kg servo
 ser monter
+esp32 (2)
+wrires
+contact switches
+3.7 v battery pack
+small breadboard
+large breaboard
+
 3D Printed Parts
 - cataput hand
 - motor cuppling
+- launch pin
+- launch pin holder
+- arm launch clip
 - botton
 -   base
--   
+-   walls
+-   cover
+
+
+
