@@ -40,5 +40,21 @@ large breaboard
 -   walls
 -   cover
 
-
-
+# Problems we encountered
+- The springs not bing strong enough
+- the srpings being too strong
+- 3d prints breaking and craking
+-   in the 
+- loading arms
+- putting arm into launhc pins.
+- the base reinforment
+-   the springs were to strong form the platform which caused the platform to curve and cause the arm  to over shoot its deisred location.
+- 
+# Things we learned
+- 3d printing (Slicing, Orca, micro SD and formatting, uploading files, and basic 3d print ing editquite
+- Using handtools (hammers, drills, saws, guide holes)
+- Microcontrollers (ESP-32 Dev, Arduino, Arduino IDE, Platform IO,
+- Coding (Functions, claude code, Platform and arduino IDE, state machine, nested loops and functions)
+- Reverse Engineering (Video Analysis, Imagination, Critical thinking, the socratic Process)
+- Teamworking (Schduling, communication discord, sacrifice)
+- 
